@@ -34,7 +34,7 @@ operator_playground/
 - **唯一例外**：ROI / overlay 类算子返回 **3 通道 BGR 彩色图**（要画彩色框），app 显示端会自动 `BGR→RGB`。
 - 算子内部统一先调 `ensure_gray(img)` 兜底，避免收到彩色图时崩。
 
-**文件归属**：`base.py` / `app.py` 由框架 owner（成江梓豪）维护，另一位不要改；B 组只在 `detection.py` 加算子。
+**文件归属**：`base.py` / `app.py` 由框架 owner（成江梓豪）维护，龚天昊不要改；B 组只在 `detection.py` 加算子。
 
 ## 怎么加一个算子（3 步，不碰 UI）
 
@@ -63,4 +63,4 @@ class MyOp(Operator):
 | 人 | 负责 |
 |---|---|
 | 成江梓豪 | app 骨架 + `base.py` 注册表 + **A 组**（校正/归一化/去噪） |
-| 另一位 | **B 组**：自适应阈值 / 正负异常检出 / 形态学开闭 / Top-hat·Bottom-hat / Sobel·Scharr / Laplacian / Canny / DoG·LoG / 连通域分析 / ROI overlay（照 `detection.py` 里的 Otsu 示例加） |
+| 龚天昊 | **B 组**：自适应阈值 / 正负异常检出 / 形态学开闭 / Top-hat·Bottom-hat / Sobel·Scharr / Laplacian / Canny / DoG·LoG / 连通域分析 / ROI overlay（照 `detection.py` 里的 Otsu 示例加） |
