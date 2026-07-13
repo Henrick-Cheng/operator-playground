@@ -8,6 +8,7 @@
     * 唯一例外：ROI/overlay 类算子返回 **3 通道 BGR 彩色图**（app 会自动转 RGB 显示）。
 - `params` 里每个 `Param.key` 必须与 `apply()` 的关键字参数名一致。
 - `id` 全局唯一；`group` 用于侧栏分组（取值见 GROUP_ORDER）。
+- 需要跨参数校验时覆盖 `validate(kwargs)`：返回提示文案（str）则 app 在侧栏警告，返回 None 表示通过。
 """
 from __future__ import annotations
 
@@ -42,6 +43,10 @@ class Operator:
 
     def apply(self, img: np.ndarray, **kwargs) -> np.ndarray:
         raise NotImplementedError
+
+    def validate(self, kwargs: dict) -> Optional[str]:
+        """跨参数校验钩子。返回警告文案则 app 在侧栏提示；返回 None 表示参数合法。"""
+        return None
 
 
 # 侧栏分组顺序 = 默认管线执行顺序（校正 → 去噪 → 检测 → 边缘 → 形态 → 其他）

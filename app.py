@@ -42,25 +42,15 @@ def render_param(op, p: Param):
     if p.kind == "int_input":
         lo = int(p.lo) if p.lo is not None else None
         hi = int(p.hi) if p.hi is not None else None
-        help_text = p.help if p.help else f"**范围：{lo} ~ {hi}**"
-        if help_text.endswith("。"):
-            help_text = help_text[:-1] + "！"
-        elif not help_text.endswith("！"):
-            help_text += "！"
-        val = st.number_input(p.label, value=int(p.default), min_value=lo, max_value=hi, help=help_text, key=key)
-        return val
+        help_text = p.help or f"范围：{lo} ~ {hi}"
+        return st.number_input(p.label, value=int(p.default), min_value=lo, max_value=hi, help=help_text, key=key)
     if p.kind == "float":
         return st.slider(p.label, float(p.lo), float(p.hi), float(p.default), float(p.step or 0.1), key=key, help=p.help)
     if p.kind == "float_input":
         lo = float(p.lo) if p.lo is not None else None
         hi = float(p.hi) if p.hi is not None else None
-        help_text = p.help if p.help else f"**范围：{lo} ~ {hi}**"
-        if help_text.endswith("。"):
-            help_text = help_text[:-1] + "！"
-        elif not help_text.endswith("！"):
-            help_text += "！"
-        val = st.number_input(p.label, value=float(p.default), min_value=lo, max_value=hi, help=help_text, key=key)
-        return val
+        help_text = p.help or f"范围：{lo} ~ {hi}"
+        return st.number_input(p.label, value=float(p.default), min_value=lo, max_value=hi, help=help_text, key=key)
     if p.kind == "bool":
         return st.checkbox(p.label, value=bool(p.default), key=key)
     if p.kind == "choice":
@@ -95,38 +85,23 @@ for g in ordered_groups:
         if st.sidebar.checkbox(op.name_cn, key=f"chk__{op.id}"):
             with st.sidebar.expander(f"⚙️ {op.name_cn} 参数", expanded=True):
                 kwargs = {}
-                param_prefix = f"{op.id}__"
+                defaults = {p.key: p.default for p in op.params}
                 for p in op.params:
-                    # 检查条件显示
+                    # 条件显示：show_when 指定的参数不等于期望值时，不渲染、用默认值
                     should_show = True
                     if p.show_when:
-                        dep_key, dep_val = list(p.show_when.items())[0]
-                        dep_full_key = param_prefix + dep_key
-                        current_val = st.session_state.get(dep_full_key, p.default)
+                        dep_key, dep_val = next(iter(p.show_when.items()))
+                        dep_full_key = f"{op.id}__{dep_key}"
+                        current_val = st.session_state.get(dep_full_key, defaults.get(dep_key))
                         if str(current_val) != str(dep_val):
                             should_show = False
 
-                    if should_show:
-                        # 渲染控件
-                        val = render_param(op, p)
-                        kwargs[p.key] = val
-                    else:
-                        # 不渲染，使用默认值
-                        kwargs[p.key] = p.default
+                    kwargs[p.key] = render_param(op, p) if should_show else p.default
 
-                # Canny 验证：高阈值必须大于低阈值
-                if op.id == "canny":
-                    thresh1 = kwargs.get("thresh1", 50)
-                    thresh2 = kwargs.get("thresh2", 150)
-                    if thresh2 <= thresh1:
-                        st.sidebar.warning(f"⚠️ Canny: 高阈值 ({thresh2}) 必须大于低阈值 ({thresh1})！")
-
-                # 连通域分析验证：最大面积必须大于最小面积
-                if op.id == "connected_components":
-                    area_min = kwargs.get("area_min", 10)
-                    area_max = kwargs.get("area_max", 100000)
-                    if area_max <= area_min:
-                        st.sidebar.warning(f"⚠️ 连通域分析: 最大面积 ({area_max}) 必须大于最小面积 ({area_min})！")
+                # 跨参数校验：算子自带 validate() 钩子，app 不关心具体规则
+                msg = op.validate(kwargs)
+                if msg:
+                    st.sidebar.warning(f"⚠️ {op.name_cn}: {msg}")
 
             selected.append((op, kwargs))
 

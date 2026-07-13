@@ -206,6 +206,11 @@ class CannyEdge(Operator):
               help="**3**：3×3（快）；**5/7**：更精细但更慢"),
     ]
 
+    def validate(self, kwargs):
+        if kwargs.get("thresh2", 150) <= kwargs.get("thresh1", 50):
+            return f"高阈值 ({kwargs['thresh2']}) 必须大于低阈值 ({kwargs['thresh1']})"
+        return None
+
     def apply(self, img, thresh1=50, thresh2=150, aperture=3, **kw):
         g = ensure_gray(img)
         return cv2.Canny(g, float(thresh1), float(thresh2), apertureSize=int(aperture))
@@ -285,6 +290,11 @@ class ConnectedComponents(Operator):
               choices=["红", "绿", "蓝", "黄"],
               help="选择框的颜色"),
     ]
+
+    def validate(self, kwargs):
+        if kwargs.get("area_max", 100000) <= kwargs.get("area_min", 10):
+            return f"最大面积 ({kwargs['area_max']}) 必须大于最小面积 ({kwargs['area_min']})"
+        return None
 
     def apply(self, img, area_min=10, area_max=100000, box_color="红", **kw):
         g = ensure_gray(img)

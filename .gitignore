@@ -6,8 +6,8 @@ __pycache__/
 *.so
 .venv/
 venv/
-test_*.py
 verify_structure.py
 get-pip.py
 test_output.txt
 wheels/
+.DS_Store
