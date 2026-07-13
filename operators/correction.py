@@ -12,7 +12,8 @@ class DarkCorrection(Operator):
     group = "校正"
     params = [
         Param("dark_ref", "暗场参考帧（可选，不传则减暗电平）", "image"),
-        Param("dark_level", "暗电平（无参考帧时统一减去）", "int", default=0, lo=0, hi=100, step=1),
+        Param("dark_level", "暗电平（无参考帧时统一减去）", "int_input", default=0, lo=0, hi=255,
+              help="**暗电平范围：0 ~ 255**！"),
     ]
 
     def apply(self, img, dark_ref=None, dark_level=0, **kw):

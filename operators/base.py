@@ -23,12 +23,14 @@ class Param:
     """一个可调参数的声明。app 据 kind 自动渲染控件，算子作者完全不碰 UI。"""
     key: str                       # 与 apply() 的关键字参数名一致
     label: str                     # 界面显示名
-    kind: str                      # "int" | "float" | "choice" | "bool" | "image"
+    kind: str                      # "int" | "float" | "int_input" | "float_input" | "choice" | "bool" | "image"
     default: Any = None
-    lo: Optional[float] = None     # int/float 下限
-    hi: Optional[float] = None     # int/float 上限
+    lo: Optional[float] = None     # int/float 下限（int_input/float_input 用于验证）
+    hi: Optional[float] = None     # int/float 上限（int_input/float_input 用于验证）
     step: Optional[float] = None   # int/float 步长
     choices: Optional[list] = None # choice 选项
+    help: Optional[str] = None     # 帮助提示文本（支持 Markdown）
+    show_when: Optional[dict] = None  # 条件显示：{"param_key": "expected_value"}，当指定参数等于该值时才显示
 
 
 class Operator:
