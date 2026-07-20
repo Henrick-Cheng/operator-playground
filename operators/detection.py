@@ -1,30 +1,59 @@
-"""B 组 · 检测 / 边缘 / 形态算子 —— 由龚天昊填充。
+"""B 组 · 检测 / 边缘 / 形态算子 —— Operator 薄包装层。
 
-======================== 加算子只需 3 步 ========================
-1) 写一个继承 Operator 的类，覆盖 id / name_cn / group / params。
-2) 实现 apply(self, img, **参数)：
-   - img 收到的是单通道灰度 uint8(0-255)，默认也返回单通道灰度 uint8；
-   - 唯一例外：ROI/overlay 类算子返回 3 通道 BGR 彩色图（app 自动转 RGB 显示）。
-3) 在类上方加 @register。app 会自动生成勾选框和参数控件，你不用碰 UI。
-* params 里每个 Param.key 必须与 apply 的关键字参数名字一致；id 全局唯一。
-* group 建议用 "检测" / "边缘" / "形态"（决定侧栏分组与管线顺序）。
-=================================================================
+每个 Operator 的 apply() 调 detection_core.py 里的纯函数，返回 dict。
+框架 unpack_result() 自动解包：mask > image > score_map 优先级选下游图，
+gx/gy/direction 等进 aux_images，list[dict] 进 tables。
 
-下面 OtsuThreshold 是一个可运行示例（灰度返回），照它加即可。
-文件末尾另有一个「彩色返回」的骨架示例，演示 overlay 类算子怎么写。
+不碰 base.py / app.py / A 组文件。
 """
 import cv2
 import numpy as np
 
 from .base import Operator, Param, register, ensure_gray
+from .detection_core import (
+    global_threshold as _global_threshold,
+    otsu_threshold as _otsu_threshold,
+    adaptive_threshold as _adaptive_threshold,
+    robust_zscore_threshold as _robust_zscore,
+    morphology_operation as _morphology,
+    tophat_detection as _tophat,
+    gradient_detection as _gradient,
+    laplacian_detection as _laplacian,
+    canny_detection as _canny,
+    dog_detection as _dog,
+    log_detection as _log,
+    multiscale_blob_detection as _multiscale,
+    connected_component_analysis as _cca,
+    draw_detections as _draw,
+)
 
 
 # ──────────────────── 检测组 ────────────────────
 
 @register
+class GlobalThreshold(Operator):
+    """3.1 全局阈值二值化。"""
+    id = "global_threshold"
+    name_cn = "全局阈值二值化"
+    group = "检测"
+    params = [
+        Param("threshold", "阈值", "int_input", default=128, lo=0, hi=255,
+              help="**范围：0 ~ 255**！超过此范围将无法输入！"),
+        Param("mode", "检出模式", "choice", default="亮缺陷 (bright)",
+              choices=["亮缺陷 (bright)", "暗缺陷 (dark)", "双向 (abs)"],
+              help="**bright**：image > thr；**dark**：image < thr；**abs**：|image| > thr"),
+    ]
+
+    def apply(self, img, threshold=128, mode="亮缺陷 (bright)", **kw):
+        mode_map = {"亮缺陷 (bright)": "bright", "暗缺陷 (dark)": "dark", "双向 (abs)": "abs"}
+        return _global_threshold(img, float(threshold), mode=mode_map.get(mode, "bright"))
+
+
+@register
 class OtsuThreshold(Operator):
+    """3.2 Otsu 阈值二值化。"""
     id = "otsu"
-    name_cn = "二值化"
+    name_cn = "Otsu 阈值二值化"
     group = "检测"
     params = [
         Param("mode", "阈值模式", "choice", default="Otsu 自动",
@@ -32,57 +61,74 @@ class OtsuThreshold(Operator):
         Param("thresh", "手动阈值", "int_input", default=128, lo=0, hi=255,
               help="**手动阈值范围：0 ~ 255**！超出此范围将无法输入！",
               show_when={"mode": "手动阈值"}),
-        Param("invert", "反相（暗缺陷取白）", "bool", default=False),
+        Param("detect_mode", "检出方向", "choice", default="亮缺陷 (bright)",
+              choices=["亮缺陷 (bright)", "暗缺陷 (dark)"],
+              help="**bright**：前景亮；**dark**：前景暗"),
     ]
 
-    def apply(self, img, mode="Otsu 自动", thresh=128, invert=False, **kw):
-        g = ensure_gray(img)
-        flag = cv2.THRESH_BINARY_INV if invert else cv2.THRESH_BINARY
+    def apply(self, img, mode="Otsu 自动", thresh=128, detect_mode="亮缺陷 (bright)", **kw):
+        mode_map = {"亮缺陷 (bright)": "bright", "暗缺陷 (dark)": "dark"}
+        core_mode = mode_map.get(detect_mode, "bright")
         if mode == "Otsu 自动":
-            _, out = cv2.threshold(g, 0, 255, flag + cv2.THRESH_OTSU)
-        else:  # 手动阈值
-            _, out = cv2.threshold(g, float(thresh), 255, flag)
-        return out
+            result = _otsu_threshold(img, mode=core_mode)
+        else:
+            # 手动阈值复用 global_threshold
+            result = _global_threshold(img, float(thresh), mode=core_mode)
+        return result
 
 
 @register
 class AdaptiveThreshold(Operator):
-    """自适应阈值检出：局部窗口内动态计算阈值，适合光照不均匀场景。"""
+    """3.3 自适应阈值检出。"""
     id = "adaptive_thresh"
     name_cn = "自适应阈值检出"
     group = "检测"
     params = [
-        Param("method", "自适应方法", "choice", default="Gaussian",
-              choices=["Gaussian", "Mean"],
-              help="**Gaussian**：加权平均（边缘更平滑）；**Mean**：简单平均（更快）"),
-        Param("block_size", "邻域块大小（奇数）", "int", default=11, lo=3, hi=99, step=2,
-              help="**范围：3 ~ 99（必须是奇数）**！越大考虑邻域越广，适合光照变化缓慢的场景"),
-        Param("C", "常数 C（从均值中减去）", "int_input", default=2, lo=-20, hi=20,
-              help="**范围：-20 ~ 20**！正值=阈值更低（更多白色），负值=阈值更高（更多黑色）"),
-        Param("invert", "反相", "bool", default=False),
+        Param("block_size", "邻域块大小（奇数）", "int", default=51, lo=3, hi=99, step=2,
+              help="**范围：3 ~ 99（必须是奇数）**！越大考虑邻域越广"),
+        Param("C", "常数 C", "float", default=5.0, lo=-20.0, hi=20.0, step=0.5,
+              help="**范围：-20 ~ 20**！正值=阈值更低（更多白色），负值=阈值更高"),
+        Param("mode", "检出方向", "choice", default="亮缺陷 (bright)",
+              choices=["亮缺陷 (bright)", "暗缺陷 (dark)"],
+              help="**bright**：亮缺陷；**dark**：暗缺陷"),
     ]
 
-    def apply(self, img, method="Gaussian", block_size=11, C=2, invert=False, **kw):
-        g = ensure_gray(img)
-        adapt_method = cv2.ADAPTIVE_THRESH_GAUSSIAN_C if method == "Gaussian" \
-            else cv2.ADAPTIVE_THRESH_MEAN_C
-        thresh_type = cv2.THRESH_BINARY_INV if invert else cv2.THRESH_BINARY
-        bs = int(block_size) | 1  # 强制奇数
-        out = cv2.adaptiveThreshold(g, 255, adapt_method, thresh_type, bs, float(C))
-        return out
+    def apply(self, img, block_size=51, C=5.0, mode="亮缺陷 (bright)", **kw):
+        mode_map = {"亮缺陷 (bright)": "bright", "暗缺陷 (dark)": "dark"}
+        return _adaptive_threshold(img, block_size=int(block_size), C=float(C),
+                                   mode=mode_map.get(mode, "bright"))
+
+
+@register
+class RobustZscore(Operator):
+    """3.4 Robust Z-score 异常阈值（median/MAD，对离群更鲁棒）。"""
+    id = "robust_zscore"
+    name_cn = "Robust Z-score 异常检出"
+    group = "检测"
+    params = [
+        Param("threshold", "Z 倍率", "float", default=4.0, lo=0.5, hi=20.0, step=0.5,
+              help="**范围：0.5 ~ 20.0**！Z-score 阈值，越大检出越少；默认 4.0（比 3σ 更严格）"),
+        Param("mode", "检出模式", "choice", default="双向 (abs)",
+              choices=["亮缺陷 (bright)", "暗缺陷 (dark)", "双向 (abs)"],
+              help="**bright**：Z > thr；**dark**：Z < -thr；**abs**：|Z| > thr"),
+    ]
+
+    def apply(self, img, threshold=4.0, mode="双向 (abs)", **kw):
+        mode_map = {"亮缺陷 (bright)": "bright", "暗缺陷 (dark)": "dark", "双向 (abs)": "abs"}
+        return _robust_zscore(img, threshold=float(threshold), mode=mode_map.get(mode, "abs"))
 
 
 @register
 class AnomalyDetect(Operator):
-    """正负异常检出：像素超出 mean ± k×std 视为异常，可选正/负/双向。"""
+    """旧版正负异常检出（mean±k·std），保留兼容。"""
     id = "anomaly_detect"
-    name_cn = "正负异常检出"
+    name_cn = "正负异常检出 (mean/std)"
     group = "检测"
     params = [
         Param("mode", "异常方向", "choice", default="双向",
               choices=["正异常（偏亮）", "负异常（偏暗）", "双向"]),
-        Param("k", "k 倍率（越大阈值越宽松）", "float", default=3.0, lo=0.5, hi=20.0, step=0.5,
-              help="**范围：0.5 ~ 20.0**！k=3 约 0.3% 像素被判为异常（符合 3σ 原则）；值越大检出越少"),
+        Param("k", "k 倍率", "float", default=3.0, lo=0.5, hi=20.0, step=0.5,
+              help="**范围：0.5 ~ 20.0**！k=3 约 0.3% 异常（3σ 原则）"),
     ]
 
     def apply(self, img, mode="双向", k=3.0, **kw):
@@ -91,109 +137,59 @@ class AnomalyDetect(Operator):
         lo_bound = mu - k * sigma
         hi_bound = mu + k * sigma
         if mode == "正异常（偏亮）":
-            mask = g > hi_bound
+            mask = (g > hi_bound).astype(np.uint8) * 255
         elif mode == "负异常（偏暗）":
-            mask = g < lo_bound
-        else:  # 双向
-            mask = (g > hi_bound) | (g < lo_bound)
-        out = np.zeros_like(g, dtype=np.uint8)
-        out[mask] = 255
-        return out
-
-
-@register
-class DogLog(Operator):
-    """DoG / LoG 点状缺陷检测：DoG=两高斯之差，LoG=高斯拉普拉斯。
-    核大小自动按 ksize = 2*ceil(3*sigma) + 1 计算。"""
-    id = "dog_log"
-    name_cn = "DoG / LoG 点状缺陷"
-    group = "检测"
-    params = [
-        Param("method", "方法", "choice", default="DoG",
-              choices=["DoG", "LoG"],
-              help="**DoG**：两高斯之差（适合不同尺度点）；**LoG**：高斯拉普拉斯（适合单尺度点）"),
-        Param("sigma", "σ（高斯核半径）", "float", default=1.5, lo=0.3, hi=10.0, step=0.1,
-              help="**范围：0.3 ~ 10.0**！σ 越大检测到的点越大；核大小自动计算为 2*ceil(3σ)+1"),
-        Param("sigma_ratio", "DoG σ2/σ1 比例", "float", default=1.6, lo=1.1, hi=3.0, step=0.1,
-              help="**范围：1.1 ~ 3.0**！仅 DoG 模式；σ2 = σ × 比例，必须 > 1",
-              show_when={"method": "DoG"}),
-        Param("scale", "输出缩放系数", "float", default=1.0, lo=0.1, hi=5.0, step=0.1,
-              help="**范围：0.1 ~ 5.0**！放大输出以增强细节"),
-    ]
-
-    def apply(self, img, method="DoG", sigma=1.5, sigma_ratio=1.6, scale=1.0, **kw):
-        g = ensure_gray(img).astype(np.float32)
-        sigma1 = float(sigma)
-
-        if method == "DoG":
-            sigma2 = sigma1 * float(sigma_ratio)
-            blur1 = cv2.GaussianBlur(g, (0, 0), sigmaX=sigma1)
-            blur2 = cv2.GaussianBlur(g, (0, 0), sigmaX=sigma2)
-            out = np.abs(blur1 - blur2) * float(scale)
-        else:  # LoG
-            # 自动计算核大小：ksize = 2 * ceil(3 * sigma) + 1
-            ksize = int(2 * np.ceil(3 * sigma1) + 1)
-            ksize = ksize | 1  # 确保奇数
-            out = np.abs(cv2.Laplacian(
-                cv2.GaussianBlur(g, (0, 0), sigmaX=sigma1),
-                cv2.CV_32F, ksize=ksize
-            )) * float(scale)
-        return np.clip(out, 0, 255).astype(np.uint8)
+            mask = (g < lo_bound).astype(np.uint8) * 255
+        else:
+            mask = ((g > hi_bound) | (g < lo_bound)).astype(np.uint8) * 255
+        return {"mask": mask, "score_map": g, "debug_info": {"mean": round(float(mu), 2),
+                "std": round(float(sigma), 2), "k": float(k)}}
 
 
 # ──────────────────── 边缘组 ────────────────────
 
 @register
-class SobelScharr(Operator):
-    """Sobel / Scharr 梯度：计算 x/y 方向梯度并合并为幅值图。"""
-    id = "sobel_scharr"
-    name_cn = "Sobel / Scharr 梯度"
+class GradientDetection(Operator):
+    """3.7 Sobel / Scharr 梯度检测。"""
+    id = "gradient_detection"
+    name_cn = "Sobel / Scharr 梯度检测"
     group = "边缘"
     params = [
-        Param("method", "方法", "choice", default="Sobel",
-              choices=["Sobel", "Scharr"]),
-        Param("ksize", "Sobel 核大小（奇数，Scharr 忽略）", "int", default=3, lo=1, hi=31, step=2),
-        Param("scale", "缩放系数", "float", default=1.0, lo=0.1, hi=10.0, step=0.1),
+        Param("method", "方法", "choice", default="sobel",
+              choices=["sobel", "scharr"],
+              help="**sobel**：可调核大小；**scharr**：3×3 精度更高"),
+        Param("ksize", "Sobel 核大小（奇数，scharr 忽略）", "int", default=3, lo=1, hi=31, step=2,
+              show_when={"method": "sobel"}),
+        Param("threshold", "二值化阈值（0=不二值化）", "float", default=0, lo=0, hi=255, step=1,
+              help="**0 = 只出响应图不二值化**；设值后输出 mask"),
     ]
 
-    def apply(self, img, method="Sobel", ksize=3, scale=1.0, **kw):
-        g = ensure_gray(img)
-        ddepth = cv2.CV_32F
-        sc = float(scale)
-        if method == "Scharr":
-            gx = cv2.Scharr(g, ddepth, 1, 0, scale=sc)
-            gy = cv2.Scharr(g, ddepth, 0, 1, scale=sc)
-        else:
-            ks = int(ksize) | 1
-            gx = cv2.Sobel(g, ddepth, 1, 0, ksize=ks, scale=sc)
-            gy = cv2.Sobel(g, ddepth, 0, 1, ksize=ks, scale=sc)
-        mag = cv2.magnitude(gx, gy)
-        return np.clip(mag, 0, 255).astype(np.uint8)
+    def apply(self, img, method="sobel", ksize=3, threshold=0, **kw):
+        thr = float(threshold) if threshold > 0 else None
+        return _gradient(img, method=method, ksize=int(ksize), threshold=thr)
 
 
 @register
-class LaplacianOp(Operator):
-    """Laplacian 二阶梯度：对噪声敏感，常需先高斯平滑。"""
+class LaplacianDetection(Operator):
+    """3.8 Laplacian 检测。"""
     id = "laplacian"
-    name_cn = "Laplacian"
+    name_cn = "Laplacian 检测"
     group = "边缘"
     params = [
         Param("ksize", "核大小", "choice", default=3, choices=[1, 3, 5, 7],
-              help="**1**：3×3（快速）；**3/5/7**：对应 3×3/5×5/7×7"),
-        Param("scale", "缩放系数", "float", default=1.0, lo=0.1, hi=10.0, step=0.1,
-              help="**范围：0.1 ~ 10.0**！放大输出增强细节"),
+              help="**1**：3×3 快速；**3/5/7**：对应 3×3/5×5/7×7"),
+        Param("threshold", "二值化阈值（0=不二值化）", "float", default=0, lo=0, hi=255, step=1,
+              help="**0 = 只出响应图不二值化**；设值后输出 mask"),
     ]
 
-    def apply(self, img, ksize=3, scale=1.0, **kw):
-        g = ensure_gray(img)
-        lap = cv2.Laplacian(g, cv2.CV_32F, ksize=int(ksize), scale=float(scale))
-        return np.clip(np.abs(lap), 0, 255).astype(np.uint8)
+    def apply(self, img, ksize=3, threshold=0, **kw):
+        thr = float(threshold) if threshold > 0 else None
+        return _laplacian(img, ksize=int(ksize), threshold=thr)
 
 
 @register
-class CannyEdge(Operator):
-    """Canny 边缘检测：双阈值 + 非极大值抑制 + 滞后跟踪。
-    高阈值通常为低阈值的 2~3 倍。"""
+class CannyDetection(Operator):
+    """3.9 Canny 边缘检测。"""
     id = "canny"
     name_cn = "Canny 边缘检测"
     group = "边缘"
@@ -204,6 +200,8 @@ class CannyEdge(Operator):
               help="**范围：0 ~ 255**！应为低阈值的 2~3 倍，且必须大于低阈值"),
         Param("aperture", "Sobel 孔径", "choice", default=3, choices=[3, 5, 7],
               help="**3**：3×3（快）；**5/7**：更精细但更慢"),
+        Param("l2_gradient", "L2 梯度（更精确）", "bool", default=True,
+              help="勾选：用 √(gx²+gy²)；不勾选：用 |gx|+|gy|（更快）"),
     ]
 
     def validate(self, kwargs):
@@ -211,156 +209,164 @@ class CannyEdge(Operator):
             return f"高阈值 ({kwargs['thresh2']}) 必须大于低阈值 ({kwargs['thresh1']})"
         return None
 
-    def apply(self, img, thresh1=50, thresh2=150, aperture=3, **kw):
-        g = ensure_gray(img)
-        return cv2.Canny(g, float(thresh1), float(thresh2), apertureSize=int(aperture))
+    def apply(self, img, thresh1=50, thresh2=150, aperture=3, l2_gradient=True, **kw):
+        return _canny(img, low_threshold=float(thresh1), high_threshold=float(thresh2),
+                      aperture_size=int(aperture), l2_gradient=bool(l2_gradient))
+
+
+@register
+class DogDetection(Operator):
+    """3.10 DoG 点状缺陷检测。"""
+    id = "dog_detection"
+    name_cn = "DoG 点状缺陷检测"
+    group = "边缘"
+    params = [
+        Param("sigma1", "σ1（小核）", "float", default=1.0, lo=0.3, hi=10.0, step=0.1,
+              help="**范围：0.3 ~ 10.0**！小高斯核半径"),
+        Param("sigma2", "σ2（大核，必须 > σ1）", "float", default=2.0, lo=0.3, hi=20.0, step=0.1,
+              help="**范围：0.3 ~ 20.0**！大高斯核半径，必须 > σ1"),
+        Param("threshold", "二值化阈值（0=不二值化）", "float", default=0, lo=0, hi=255, step=0.5,
+              help="**0 = 只出响应图不二值化**；设值后输出 mask"),
+        Param("mode", "检出模式", "choice", default="双向 (abs)",
+              choices=["亮缺陷 (bright)", "暗缺陷 (dark)", "双向 (abs)"],
+              help="**bright**：DoG > thr；**dark**：DoG < -thr；**abs**：|DoG| > thr"),
+    ]
+
+    def validate(self, kwargs):
+        if kwargs.get("sigma2", 2.0) <= kwargs.get("sigma1", 1.0):
+            return f"σ2 ({kwargs['sigma2']}) 必须大于 σ1 ({kwargs['sigma1']})"
+        return None
+
+    def apply(self, img, sigma1=1.0, sigma2=2.0, threshold=0, mode="双向 (abs)", **kw):
+        mode_map = {"亮缺陷 (bright)": "bright", "暗缺陷 (dark)": "dark", "双向 (abs)": "abs"}
+        thr = float(threshold) if threshold > 0 else None
+        return _dog(img, sigma1=float(sigma1), sigma2=float(sigma2),
+                    threshold=thr, mode=mode_map.get(mode, "abs"))
+
+
+@register
+class LogDetection(Operator):
+    """3.11 LoG 点状缺陷检测。"""
+    id = "log_detection"
+    name_cn = "LoG 点状缺陷检测"
+    group = "边缘"
+    params = [
+        Param("sigma", "σ（高斯核半径）", "float", default=2.0, lo=0.3, hi=10.0, step=0.1,
+              help="**范围：0.3 ~ 10.0**！核大小自动计算为 2×ceil(3σ)+1"),
+        Param("threshold", "二值化阈值（0=不二值化）", "float", default=0, lo=0, hi=255, step=0.5,
+              help="**0 = 只出响应图不二值化**；设值后输出 mask"),
+    ]
+
+    def apply(self, img, sigma=2.0, threshold=0, **kw):
+        thr = float(threshold) if threshold > 0 else None
+        return _log(img, sigma=float(sigma), threshold=thr)
 
 
 # ──────────────────── 形态组 ────────────────────
 
-def _make_kernel(ksize, shape):
-    """构造形态学结构元。shape: 0=矩形, 1=椭圆, 2=十字。"""
-    ks = int(ksize) | 1  # 强制奇数
-    shapes = {"矩形": cv2.MORPH_RECT, "椭圆": cv2.MORPH_ELLIPSE, "十字": cv2.MORPH_CROSS}
-    return cv2.getStructuringElement(shapes.get(shape, cv2.MORPH_RECT), (ks, ks))
-
-
 @register
-class MorphOpenClose(Operator):
-    """形态学开闭运算：开运算去小白点，闭运算填小黑洞。"""
-    id = "morph_open_close"
-    name_cn = "形态学开闭运算"
+class MorphologyOperation(Operator):
+    """3.5 形态学操作：erode/dilate/open/close/gradient。"""
+    id = "morphology"
+    name_cn = "形态学操作"
     group = "形态"
     params = [
-        Param("op", "运算", "choice", default="开运算",
-              choices=["开运算", "闭运算"],
-              help="**开运算**：腐蚀+膨胀 → 去小白点；**闭运算**：膨胀+腐蚀 → 填小黑洞"),
+        Param("operation", "运算", "choice", default="open",
+              choices=["erode", "dilate", "open", "close", "gradient"],
+              help="**open**：去噪点；**close**：填孔洞；**erode**：收缩；**dilate**：膨胀；**gradient**：边界"),
         Param("ksize", "核大小（奇数）", "int", default=5, lo=1, hi=31, step=2,
               help="**范围：1 ~ 31**！奇数，越大影响范围越广"),
-        Param("kernel_shape", "核形状", "choice", default="矩形",
-              choices=["矩形", "椭圆", "十字"],
-              help="**矩形**：各向同性；**椭圆**：圆角；**十字**：十字形"),
+        Param("kernel_shape", "核形状", "choice", default="rect",
+              choices=["rect", "ellipse", "cross"],
+              help="**rect**：矩形；**ellipse**：椭圆；**cross**：十字"),
         Param("iterations", "迭代次数", "int", default=1, lo=1, hi=20, step=1,
               help="**范围：1 ~ 20**！次数越多效果越强"),
     ]
 
-    def apply(self, img, op="开运算", ksize=5, kernel_shape="矩形", iterations=1, **kw):
-        g = ensure_gray(img)
-        kernel = _make_kernel(ksize, kernel_shape)
-        morph_op = cv2.MORPH_OPEN if op == "开运算" else cv2.MORPH_CLOSE
-        return cv2.morphologyEx(g, morph_op, kernel, iterations=int(iterations))
+    def apply(self, img, operation="open", ksize=5, kernel_shape="rect", iterations=1, **kw):
+        return _morphology(img, operation=operation, kernel_size=int(ksize),
+                           iterations=int(iterations), kernel_shape=kernel_shape)
 
 
 @register
-class TopHatBottomHat(Operator):
-    """Top-hat 提取比邻域亮的细节，Bottom-hat 提取比邻域暗的细节。"""
-    id = "tophat_bottomhat"
-    name_cn = "Top-hat / Bottom-hat"
+class TopHatDetection(Operator):
+    """3.6 White/Black Top-hat 检测。"""
+    id = "tophat"
+    name_cn = "Top-hat 检测"
     group = "形态"
     params = [
-        Param("op", "运算", "choice", default="Top-hat",
-              choices=["Top-hat", "Bottom-hat"],
-              help="**Top-hat**：原图-开运算 → 提取亮细节；**Bottom-hat**：闭运算-原图 → 提取暗细节"),
+        Param("mode", "模式", "choice", default="white",
+              choices=["white", "black"],
+              help="**white**：亮细节；**black**：暗细节"),
         Param("ksize", "核大小（奇数）", "int", default=15, lo=1, hi=99, step=2,
-              help="**范围：1 ~ 99**！奇数，越大邻域越广，适合更大尺度细节"),
-        Param("kernel_shape", "核形状", "choice", default="矩形",
-              choices=["矩形", "椭圆", "十字"],
-              help="**矩形**：各向同性；**椭圆**：圆角；**十字**：十字形"),
+              help="**范围：1 ~ 99**！越大邻域越广"),
+        Param("kernel_shape", "核形状", "choice", default="rect",
+              choices=["rect", "ellipse", "cross"]),
+        Param("threshold", "二值化阈值（0=不二值化）", "float", default=0, lo=0, hi=255, step=1,
+              help="**0 = 只出 Top-hat 响应图不二值化**；设值后输出 mask"),
     ]
 
-    def apply(self, img, op="Top-hat", ksize=15, kernel_shape="矩形", **kw):
-        g = ensure_gray(img)
-        kernel = _make_kernel(ksize, kernel_shape)
-        morph_op = cv2.MORPH_TOPHAT if op == "Top-hat" else cv2.MORPH_BLACKHAT
-        return cv2.morphologyEx(g, morph_op, kernel)
+    def apply(self, img, mode="white", ksize=15, kernel_shape="rect", threshold=0, **kw):
+        thr = float(threshold) if threshold > 0 else None
+        return _tophat(img, kernel_size=int(ksize), mode=mode, threshold=thr)
 
 
 @register
-class ConnectedComponents(Operator):
-    """连通域分析：对二值图做连通域标注，过滤面积后画框 + 编号，返回 BGR 彩色图。"""
+class ConnectedComponentAnalysis(Operator):
+    """3.13 + 3.14 连通域分析 + ROI overlay 可视化。"""
     id = "connected_components"
-    name_cn = "连通域分析"
+    name_cn = "连通域分析 + Overlay"
     group = "形态"
     params = [
-        Param("area_min", "最小面积", "int_input", default=10, lo=1, hi=1000000,
+        Param("min_area", "最小面积", "int_input", default=5, lo=1, hi=1000000,
               help="**范围：1 ~ 1000000**！小于此面积的连通域被过滤"),
-        Param("area_max", "最大面积", "int_input", default=100000, lo=1, hi=10000000,
+        Param("max_area", "最大面积", "int_input", default=100000, lo=1, hi=10000000,
               help="**范围：1 ~ 10000000**！大于此面积的连通域被过滤"),
-        Param("box_color", "框色", "choice", default="红",
-              choices=["红", "绿", "蓝", "黄"],
-              help="选择框的颜色"),
+        Param("draw_mode", "绘制模式", "choice", default="bbox",
+              choices=["bbox", "mask_overlay", "contour"],
+              help="**bbox**：画框；**mask_overlay**：半透明叠加；**contour**：画轮廓"),
     ]
 
     def validate(self, kwargs):
-        if kwargs.get("area_max", 100000) <= kwargs.get("area_min", 10):
-            return f"最大面积 ({kwargs['area_max']}) 必须大于最小面积 ({kwargs['area_min']})"
+        if kwargs.get("max_area", 100000) <= kwargs.get("min_area", 5):
+            return f"最大面积 ({kwargs['max_area']}) 必须大于最小面积 ({kwargs['min_area']})"
         return None
 
-    def apply(self, img, area_min=10, area_max=100000, box_color="红", **kw):
+    def apply(self, img, min_area=5, max_area=100000, draw_mode="bbox", **kw):
         g = ensure_gray(img)
-        # 如果输入已是二值图直接用，否则 Otsu 自动二值化
+        # 如果输入不是二值图，先 Otsu 自动二值化
+        src = g.copy()
         if not np.array_equal(g, np.clip(g, 0, 1) * 255):
             _, g = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        n, labels, stats, centroids = cv2.connectedComponentsWithStats(g)
-        vis = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
-        colors = {"红": (0, 0, 255), "绿": (0, 255, 0), "蓝": (255, 0, 0), "黄": (0, 255, 255)}
-        bgr = colors.get(box_color, (0, 0, 255))
-        count = 0
-        for i in range(1, n):  # 跳过背景 0
-            x, y, w, h, area = stats[i]
-            if area < int(area_min) or area > int(area_max):
-                continue
-            count += 1
-            cv2.rectangle(vis, (x, y), (x + w, y + h), bgr, 2)
-            cv2.putText(vis, str(count), (x, y - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, bgr, 1, cv2.LINE_AA)
-        # 左上角汇总
-        cv2.putText(vis, f"count={count}", (8, 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, bgr, 2, cv2.LINE_AA)
-        return vis  # BGR
+
+        comps = _cca(g, image=src, min_area=int(min_area), max_area=int(max_area))
+        vis = _draw(src, g, comps, mode=draw_mode)
+
+        return {
+            "mask": g,
+            "overlay": vis,  # dict 里的彩图按 RGB（draw_detections 已返回 RGB）
+            "components": comps,
+            "debug_info": {"count": len(comps)},
+        }
 
 
 @register
-class RoiOverlay(Operator):
-    """ROI 框选 overlay：阈值分割 → 连通域 → 画框 + 面积标注，返回 BGR 彩色图。"""
-    id = "roi_overlay"
-    name_cn = "ROI 框选 overlay"
-    group = "形态"
+class MultiscaleBlobDetection(Operator):
+    """3.12 多尺度 DoG / LoG blob 检测（P3）。"""
+    id = "multiscale_blob"
+    name_cn = "多尺度 Blob 检测"
+    group = "检测"
     params = [
-        Param("thresh", "阈值（0=Otsu 自动）", "int", default=0, lo=0, hi=255, step=1,
-              help="**范围：0 ~ 255**！0=Otsu 自动计算阈值"),
-        Param("invert", "反相（暗缺陷取白）", "bool", default=True,
-              help="勾选后暗缺陷被标为白色，亮缺陷为黑色"),
-        Param("area_min", "最小面积", "int_input", default=10, lo=1, hi=1000000,
-              help="**范围：1 ~ 1000000**！小于此面积的连通域被过滤"),
-        Param("show_area", "显示面积数值", "bool", default=True,
-              help="勾选后在框旁边显示连通域面积"),
+        Param("method", "方法", "choice", default="dog",
+              choices=["dog", "log"],
+              help="**dog**：差高斯；**log**：高斯拉普拉斯"),
+        Param("sigmas", "尺度列表（逗号分隔）", "choice", default="1,2,4,8",
+              choices=["1,2,4,8", "1,2,4", "2,4,8,16"]),
+        Param("threshold", "二值化阈值（0=不二值化）", "float", default=0, lo=0, hi=255, step=0.5,
+              help="**0 = 只出响应图不二值化**"),
     ]
 
-    def apply(self, img, thresh=0, invert=True, area_min=10, show_area=True, **kw):
-        g = ensure_gray(img)
-        # 二值化
-        if int(thresh) == 0:
-            flag = cv2.THRESH_BINARY_INV if invert else cv2.THRESH_BINARY
-            _, mask = cv2.threshold(g, 0, 255, flag + cv2.THRESH_OTSU)
-        else:
-            flag = cv2.THRESH_BINARY_INV if invert else cv2.THRESH_BINARY
-            _, mask = cv2.threshold(g, float(thresh), 255, flag)
-        # 连通域
-        n, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
-        vis = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
-        count = 0
-        for i in range(1, n):
-            x, y, w, h, area = stats[i]
-            if area < int(area_min):
-                continue
-            count += 1
-            cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 0, 255), 2)
-            label = str(count)
-            if show_area:
-                label += f" a={area}"
-            cv2.putText(vis, label, (x, y - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(vis, f"defects={count}", (8, 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2, cv2.LINE_AA)
-        return vis  # BGR
+    def apply(self, img, method="dog", sigmas="1,2,4,8", threshold=0, **kw):
+        sigma_list = [float(s) for s in sigmas.split(",")]
+        thr = float(threshold) if threshold > 0 else None
+        return _multiscale(img, sigmas=sigma_list, method=method, threshold=thr)
